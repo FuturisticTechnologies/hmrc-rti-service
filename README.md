@@ -23,6 +23,8 @@ the ledger would stop being the record of what was filed.
 | Migrations | Ordered `.sql` files applied on boot, mirroring `alembic upgrade head`. |
 | Logging | Structured JSON on stdout. |
 
+Each policy accepts a configurable list of codes (`PlatformAuth:Policies`), so dedicated `rti:*` codes can be added to `SYSTEM_PERMISSIONS` later and listed alongside the existing ones with no downtime. A route without an explicit policy fails closed (denied for every caller); anonymous routes must opt out with `AllowAnonymous`.
+
 Tokens are issued once, at `POST /api/v1/auth/login` on the payroll API, and
 work here unchanged.
 
