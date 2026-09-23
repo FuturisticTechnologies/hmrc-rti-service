@@ -41,6 +41,7 @@ public class SmpFpsEvidenceTests
         Id = Guid.NewGuid(),
         TenantId = _tenant.TenantId,
         Status = "committed",
+        LedgerEntryHash = "abc123",
         EmployeeCount = 1,
         GrossEarnings = 3000.00m,
         TotalPayeTax = 500.00m,
