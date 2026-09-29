@@ -60,7 +60,9 @@ public static class SystemEndpoints
                 credentialsConfigured = hmrc.Value.IsConfigured,
                 // Reflects SOW gating rule 3 at runtime, so an operator can see
                 // whether live filing is actually possible in this environment.
-                liveSubmissionPermitted = hmrc.Value.AllowLiveSubmission && env.IsProduction(),
+                liveSubmissionPermitted = hmrc.Value.IsLiveSubmissionPermitted(env),
+                allowLiveSubmission = hmrc.Value.AllowLiveSubmission,
+                effectiveMode = hmrc.Value.EffectiveMode(env),
             },
         }))
         .WithName("Meta")
