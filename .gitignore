@@ -11,3 +11,5 @@ TestResults/
 # Local overrides and secrets - never commit
 appsettings.Development.json
 .env
+
+.idea/
