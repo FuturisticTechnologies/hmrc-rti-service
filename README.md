@@ -342,7 +342,7 @@ src/Hmrc.Rti.Api/
   Application/    envelope builder + validation, submission orchestration
   Endpoints/      minimal-API route definitions
 migrations/       ordered SQL, applied on boot
-tests/            115 unit tests, no database required
+tests/            348 unit tests, no database required
 ```
 
 The test count above is collected cases, not test methods — `[Theory]` rows
@@ -353,7 +353,7 @@ dotnet test tests/Hmrc.Rti.Tests --list-tests
 ```
 
 Quote that number rather than a remembered one. This figure was documented as
-36, then 89, then 104, and was wrong each time within a sprint of being written — not
+36, then 89, then 115, then 348, and was wrong each time within a sprint of being written — not
 because anyone estimated, but because later tickets added tests and nobody came
 back to the README.
 
