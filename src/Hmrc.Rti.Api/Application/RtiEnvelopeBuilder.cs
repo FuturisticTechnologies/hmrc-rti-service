@@ -45,7 +45,8 @@ public static partial class RtiEnvelopeBuilder
         string payeReference,
         string accountsOfficeReference,
         string correlationId,
-        IReadOnlyDictionary<string, SmpPayRunEvidence>? smpEvidence = null)
+        IReadOnlyDictionary<string, SmpPayRunEvidence>? smpEvidence = null,
+        LateReportingReason lateReportingReason = LateReportingReason.None)
     {
         var envelope = new
         {
@@ -82,6 +83,8 @@ public static partial class RtiEnvelopeBuilder
                 employerPayrollCost = Money(payRun.EmployerPayrollCost),
                 netPay = Money(payRun.NetPay),
             },
+            // HMRC code (A-H) when filed late; null when on time.
+            lateReason = lateReportingReason.ToHmrcCode(),
             employees = payRun.Lines.Select(line => BuildEmployee(line, smpEvidence)).ToArray(),
         };
 
