@@ -154,6 +154,11 @@ public sealed class RtiSubmission
     /// <summary>Source pay run in the payroll service. Null for a standalone EPS.</summary>
     public Guid? PayRunId { get; set; }
 
+    /// <summary>Set only on an amending FPS: the accepted submission it corrects. The original row is never touched.</summary>
+    public Guid? AmendsSubmissionId { get; set; }
+
+    public string? AmendmentReason { get; set; }
+
     public string EmployerPayeReference { get; set; } = string.Empty;
     public string AccountsOfficeReference { get; set; } = string.Empty;
 
