@@ -50,6 +50,33 @@ public static class RtiEndpoints
             .WithName("CreateFps")
             .WithSummary("Build and validate a Full Payment Submission from a committed pay run.");
 
+        group.MapPost("/submissions/{id:guid}/amend", async (
+                Guid id,
+                AmendFpsRequest request,
+                HttpContext http,
+                SubmissionService service,
+                RtiDbContext db,
+                IdempotencyStore idempotency,
+                TenantContext tenant,
+                CancellationToken ct) =>
+            {
+                var replay = await idempotency.TryReplayAsync(db, http.Request, tenant.TenantId, request, ct);
+                if (replay is not null)
+                {
+                    return Results.Content(replay.Body, "application/json", statusCode: replay.StatusCode);
+                }
+
+                var result = await service.AmendFpsAsync(id, request, BearerToken(http), ct);
+
+                await idempotency.RecordAsync(
+                    db, http.Request, tenant.TenantId, request, StatusCodes.Status201Created, result, ct);
+
+                return Results.Created($"/api/v1/rti/submissions/{result.Id}", result);
+            })
+            .RequireAuthorization(SubmitPolicy)
+            .WithName("AmendFps")
+            .WithSummary("File a further FPS correcting an accepted one; links both audit trails.");
+
         group.MapPost("/eps", async (
                 CreateEpsRequest request,
                 HttpContext http,
