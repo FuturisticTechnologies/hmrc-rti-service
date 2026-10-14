@@ -7,7 +7,7 @@ namespace Hmrc.Rti.Tests;
 public class FpsAmendmentTests
 {
     private static string Fps(string gross, string taxToDate) =>
-        $$"""{"totals":{"grossEarnings":"{{gross}}"},"employees":[{"payrollId":"001","pay":{"gross":"{{gross}}"},"paye":{"taxPaidToDate":"{{taxToDate}}"},"nationalInsurance":{}}]}""";
+        $$$"""{"totals":{"grossEarnings":"{{{gross}}}"},"employees":[{"payrollId":"001","pay":{"gross":"{{{gross}}}"},"paye":{"taxPaidToDate":"{{{taxToDate}}}"},"nationalInsurance":{}}]}""";
 
     [Fact]
     public void Diff_names_the_corrected_pay_run_and_worker_figures()
