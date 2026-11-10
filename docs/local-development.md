@@ -122,3 +122,5 @@ sandbox. The migrations, the RLS policies and the whole HTTP surface are
 unexercised until that happens.
 
 "Builds clean and the tests pass" is not "works". Tracked as M6-12.
+
+To close it, run `scripts/verify-runtime.sh` (compose up, schemas/RLS, login, cross-tenant read, FPS build and transmit) and record its output on the ticket (SNOV-274). The hub's dispatcher step is `integration-hub/scripts/verify-dispatch.sh`.
