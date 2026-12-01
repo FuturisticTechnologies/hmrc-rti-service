@@ -5,6 +5,7 @@
 // the move and appends the audit event in one step. Status has a private setter,
 // so there is no code path that bypasses the state machine.
 // ---------------------------------------------------------------------------
+using Hmrc.Rti.Api.Application.Smp;
 using Hmrc.Rti.Api.Domain;
 using Hmrc.Rti.Api.Infrastructure;
 using Microsoft.EntityFrameworkCore;
@@ -19,6 +20,12 @@ public sealed record CreateFpsRequest
     public Guid PayRunId { get; init; }
     public string EmployerPayeReference { get; init; } = string.Empty;
     public string AccountsOfficeReference { get; init; } = string.Empty;
+
+    /// <summary>
+    /// Statutory maternity pay facts for employees on this pay run. Optional;
+    /// each entry is assessed and its evidence attached to the FPS payload.
+    /// </summary>
+    public IReadOnlyList<SmpEmployeeRequest>? MaternityPay { get; init; }
 }
 
 public sealed record CreateEpsRequest
@@ -31,6 +38,12 @@ public sealed record CreateEpsRequest
     public decimal TotalEmployeeNi { get; init; }
     public decimal TotalEmployerNi { get; init; }
     public bool NoPaymentForPeriod { get; init; }
+
+    /// <summary>Statutory maternity pay recovered in the period. See <c>SmpRecovery</c>.</summary>
+    public decimal SmpRecovered { get; init; }
+
+    /// <summary>NIC compensation on SMP in the period; small employers only.</summary>
+    public decimal SmpNicCompensation { get; init; }
 }
 
 public sealed record SubmissionResponse
@@ -140,9 +153,11 @@ public sealed class SubmissionService(
             CreatedByUserId = tenant.UserId,
         };
 
+        var smp = SmpPayRunAssessor.AssessAll(request.MaternityPay, payRun);
+
         submission.Payload = RtiEnvelopeBuilder.BuildFps(
             payRun, submission.EmployerPayeReference,
-            submission.AccountsOfficeReference, submission.CorrelationId);
+            submission.AccountsOfficeReference, submission.CorrelationId, smp.Evidence);
         submission.PayloadHash = RtiEnvelopeBuilder.Hash(submission.Payload);
 
         db.Submissions.Add(submission);
@@ -153,6 +168,11 @@ public sealed class SubmissionService(
 
         var validation = RtiEnvelopeBuilder.ValidateFps(
             payRun, submission.EmployerPayeReference, submission.AccountsOfficeReference);
+
+        if (smp.Errors.Count > 0)
+        {
+            validation = new ValidationOutcome(false, [.. validation.Errors, .. smp.Errors]);
+        }
 
         ApplyValidation(submission, validation);
         await db.SaveChangesAsync(ct);
@@ -190,7 +210,8 @@ public sealed class SubmissionService(
             submission.EmployerPayeReference, submission.AccountsOfficeReference,
             submission.CorrelationId,
             request.TotalEmployeeNi, request.TotalEmployerNi, request.TotalPayeTax,
-            request.NoPaymentForPeriod);
+            request.NoPaymentForPeriod,
+            request.SmpRecovered, request.SmpNicCompensation);
         submission.PayloadHash = RtiEnvelopeBuilder.Hash(submission.Payload);
 
         db.Submissions.Add(submission);
