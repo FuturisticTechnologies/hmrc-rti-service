@@ -186,10 +186,15 @@ public static partial class RtiEnvelopeBuilder
 
         // An uncommitted pay run can still change. Filing one would mean telling
         // HMRC something the ledger does not yet agree with.
-        if (!payRun.Status.Equals("committed", StringComparison.OrdinalIgnoreCase)
-            && !payRun.Status.Equals("completed", StringComparison.OrdinalIgnoreCase))
+        if (!payRun.Status.Equals("committed", StringComparison.OrdinalIgnoreCase))
         {
             errors.Add($"Pay run status is '{payRun.Status}'; only a committed pay run can be filed.");
+        }
+
+        // The envelope must be tied to the immutable ledger entry it came from.
+        if (string.IsNullOrWhiteSpace(payRun.LedgerEntryHash))
+        {
+            errors.Add("Pay run has no ledger entry hash; the filing cannot be tied to the ledger.");
         }
 
         if (payRun.Lines.Count == 0)

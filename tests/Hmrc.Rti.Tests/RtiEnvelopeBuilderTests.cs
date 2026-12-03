@@ -78,6 +78,25 @@ public class RtiEnvelopeBuilderTests
         Assert.Contains(result.Errors, e => e.Contains("committed", StringComparison.OrdinalIgnoreCase));
     }
 
+    [Theory]
+    [InlineData("completed")]
+    [InlineData("draft")]
+    public void Only_a_committed_status_is_accepted(string status)
+    {
+        var result = RtiEnvelopeBuilder.ValidateFps(ValidPayRun() with { Status = status }, Paye, AccountsOffice);
+        Assert.False(result.IsValid);
+    }
+
+    [Fact]
+    public void Rejects_a_pay_run_with_no_ledger_entry_hash()
+    {
+        var result = RtiEnvelopeBuilder.ValidateFps(
+            ValidPayRun() with { LedgerEntryHash = null }, Paye, AccountsOffice);
+
+        Assert.False(result.IsValid);
+        Assert.Contains(result.Errors, e => e.Contains("ledger entry hash", StringComparison.Ordinal));
+    }
+
     [Fact]
     public void Rejects_totals_that_do_not_tie_to_the_line_sums()
     {
