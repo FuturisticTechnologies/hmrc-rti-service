@@ -36,6 +36,33 @@ public class PlatformPipelineTests
     }
 
     [Fact]
+    public async Task An_unbindable_body_gets_the_readable_message_not_the_framework_text()
+    {
+        var (status, detail) = await SendAsync("application/json", """{"periodNumber": 5""");
+
+        Assert.Equal(400, status);
+        Assert.Equal(ErrorMapper.ValidationMessage, detail);
+    }
+
+    [Fact]
+    public async Task An_unhandled_exception_is_a_generic_500_that_does_not_leak_its_message()
+    {
+        var services = new ServiceCollection().AddLogging().BuildServiceProvider();
+        var app = new ApplicationBuilder(services);
+        app.UsePlatformPipeline(new HostingEnvironment { EnvironmentName = Environments.Development });
+        app.Run(_ => throw new InvalidOperationException("connection string Host=db;Password=hunter2"));
+
+        var ctx = new DefaultHttpContext { RequestServices = services };
+        ctx.Response.Body = new MemoryStream();
+        await app.Build()(ctx);
+
+        ctx.Response.Body.Position = 0;
+        using var doc = await JsonDocument.ParseAsync(ctx.Response.Body);
+        Assert.Equal(500, ctx.Response.StatusCode);
+        Assert.Equal(ErrorMapper.ServerMessage, doc.RootElement.GetProperty("detail").GetString());
+    }
+
+    [Fact]
     public async Task Field_errors_ride_alongside_detail_in_the_envelope()
     {
         var services = new ServiceCollection().AddLogging().BuildServiceProvider();

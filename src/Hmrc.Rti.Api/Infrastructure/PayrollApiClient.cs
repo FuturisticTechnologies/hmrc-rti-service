@@ -73,8 +73,23 @@ public sealed class PayrollApiClient(HttpClient http, ILogger<PayrollApiClient> 
 
             if (!response.IsSuccessStatusCode)
             {
-                throw ApiException.BadGateway(
-                    $"The payroll API returned {(int)response.StatusCode} for pay run {payRunId}.");
+                var status = (int)response.StatusCode;
+                var mapped = ErrorMapper.FromResponse(
+                    status, await response.Content.ReadAsStringAsync(ct));
+
+                logger.LogWarning("payroll_api.rejected {PayRunId} {StatusCode} {Category}",
+                    payRunId, status, mapped.Category);
+
+                // The caller's input was refused (FastAPI answers 422 with "detail" as an
+                // array of field problems) or clashes with current state: say so, with the
+                // fields, rather than reporting our own upstream as broken.
+                throw mapped.Category switch
+                {
+                    ErrorCategory.Validation or ErrorCategory.Conflict =>
+                        new ApiException(status, mapped.Message, mapped.FieldErrors),
+                    _ => ApiException.BadGateway(
+                        $"The payroll API returned {status} for pay run {payRunId}. {mapped.Message}"),
+                };
             }
 
             var body = await response.Content.ReadAsStringAsync(ct);
