@@ -26,6 +26,9 @@ public sealed record CreateFpsRequest
     /// each entry is assessed and its evidence attached to the FPS payload.
     /// </summary>
     public IReadOnlyList<SmpEmployeeRequest>? MaternityPay { get; init; }
+
+    /// <summary>HMRC late-reporting reason code (A-H). Required if the FPS is filed after the payment date; an error otherwise.</summary>
+    public string? LateReportingReason { get; init; }
 }
 
 public sealed record CreateEpsRequest
@@ -155,9 +158,23 @@ public sealed class SubmissionService(
 
         var smp = SmpPayRunAssessor.AssessAll(request.MaternityPay, payRun);
 
+        var lateErrors = new List<string>();
+        var reason = Application.LateReportingReason.None;
+        if (!LateReporting.TryParseHmrcCode(request.LateReportingReason, out reason))
+        {
+            lateErrors.Add($"Late-reporting reason '{request.LateReportingReason}' is not an HMRC code (A-H).");
+        }
+        else
+        {
+            lateErrors.AddRange(LateReporting.Evaluate(
+                payRun.PayPeriod.PaymentDate,
+                RtiRequestValidator.UkToday(DateTimeOffset.UtcNow),
+                reason).Errors);
+        }
+
         submission.Payload = RtiEnvelopeBuilder.BuildFps(
             payRun, submission.EmployerPayeReference,
-            submission.AccountsOfficeReference, submission.CorrelationId, smp.Evidence);
+            submission.AccountsOfficeReference, submission.CorrelationId, smp.Evidence, reason);
         submission.PayloadHash = RtiEnvelopeBuilder.Hash(submission.Payload);
 
         db.Submissions.Add(submission);
@@ -172,6 +189,11 @@ public sealed class SubmissionService(
         if (smp.Errors.Count > 0)
         {
             validation = new ValidationOutcome(false, [.. validation.Errors, .. smp.Errors]);
+        }
+
+        if (lateErrors.Count > 0)
+        {
+            validation = new ValidationOutcome(false, [.. validation.Errors, .. lateErrors]);
         }
 
         ApplyValidation(submission, validation);

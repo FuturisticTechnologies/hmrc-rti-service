@@ -160,6 +160,17 @@ public class RtiEnvelopeBuilderTests
     }
 
     [Fact]
+    public void Fps_envelope_carries_the_late_reporting_code()
+    {
+        var json = RtiEnvelopeBuilder.BuildFps(
+            ValidPayRun(), Paye, AccountsOffice, "corr-1",
+            lateReportingReason: LateReportingReason.ReasonableExcuse);
+
+        using var doc = JsonDocument.Parse(json);
+        Assert.Equal("G", doc.RootElement.GetProperty("lateReason").GetString());
+    }
+
+    [Fact]
     public void Fps_envelope_carries_the_figures_and_the_ledger_link()
     {
         var payRun = ValidPayRun();

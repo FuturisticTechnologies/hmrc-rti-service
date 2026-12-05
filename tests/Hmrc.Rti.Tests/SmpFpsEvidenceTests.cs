@@ -76,6 +76,8 @@ public class SmpFpsEvidenceTests
         EmployerPayeReference = Paye,
         AccountsOfficeReference = AccountsOffice,
         MaternityPay = [employee],
+        // The fixed 2025 payment date is long past, so the FPS is late.
+        LateReportingReason = "G",
     };
 
     [Fact]
