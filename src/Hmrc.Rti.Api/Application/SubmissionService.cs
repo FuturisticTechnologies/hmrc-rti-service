@@ -278,9 +278,9 @@ public sealed class SubmissionService(
             // retry would ever touch this submission again, so record a failed
             // attempt. Not the request's token: the caller may have gone away.
             submission.LastError = Truncate(ex.Message, 2000);
-            submission.NextAttemptAt = DateTimeOffset.UtcNow.Add(BackoffFor(submission.Attempts));
             db.SubmissionEvents.Add(submission.TransitionTo(
-                RtiSubmissionStatus.Failed, "failed", ex.Message, tenant.UserId));
+                RtiSubmissionStatus.Failed, "failed", $"No response from HMRC: {ex.Message}", tenant.UserId));
+            ScheduleRetryOrManualReview(submission);
             await db.SaveChangesAsync(CancellationToken.None);
             throw;
         }
@@ -309,9 +309,9 @@ public sealed class SubmissionService(
 
             case RtiSubmissionStatus.Failed:
                 submission.LastError = result.Detail;
-                submission.NextAttemptAt = DateTimeOffset.UtcNow.Add(BackoffFor(submission.Attempts));
                 db.SubmissionEvents.Add(submission.TransitionTo(
                     RtiSubmissionStatus.Failed, "failed", result.Detail, tenant.UserId));
+                ScheduleRetryOrManualReview(submission);
                 break;
 
             default:
@@ -323,7 +323,18 @@ public sealed class SubmissionService(
                     $"for submission {submission.Id}.");
         }
 
-        await db.SaveChangesAsync(ct);
+        try
+        {
+            await db.SaveChangesAsync(ct);
+        }
+        catch (DbUpdateException ex) when (ex.InnerException is Npgsql.PostgresException { SqlState: "23505" })
+        {
+            // ix_rti_submissions_unique_accepted_fps: another FPS for this pay run
+            // was accepted first.
+            throw ApiException.Conflict(
+                $"Pay run {submission.PayRunId} already has an accepted FPS; this one was not recorded as accepted.");
+        }
+
         logger.LogInformation("rti.transmitted {SubmissionId} {Status} {Attempts}",
             submission.Id, submission.Status, submission.Attempts);
 
@@ -449,6 +460,25 @@ public sealed class SubmissionService(
     /// </remarks>
     internal static TimeSpan BackoffFor(int attempt) =>
         TimeSpan.FromMinutes(Math.Pow(2, Math.Clamp(attempt, 1, MaxAttempts) - 1));
+
+    /// <summary>
+    /// After a failed attempt: schedule the next backoff, or, once the attempt
+    /// ceiling is hit, stop automatic retry and record a manual-review event.
+    /// </summary>
+    private void ScheduleRetryOrManualReview(RtiSubmission submission)
+    {
+        if (submission.Attempts < MaxAttempts)
+        {
+            submission.NextAttemptAt = DateTimeOffset.UtcNow.Add(BackoffFor(submission.Attempts));
+            return;
+        }
+
+        submission.NextAttemptAt = null;
+        db.SubmissionEvents.Add(submission.AppendEvent(
+            "manual_review",
+            $"Reached the maximum of {MaxAttempts} attempts; automatic retry stopped. Last HMRC response: {submission.LastError}",
+            tenant.UserId));
+    }
 
     private static string Truncate(string value, int max) =>
         value.Length <= max ? value : value[..max];

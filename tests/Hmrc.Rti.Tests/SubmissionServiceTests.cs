@@ -183,6 +183,28 @@ public class SubmissionServiceTests
         Assert.Equal(nameof(RtiSubmissionStatus.Rejected), last.ToStatus);
     }
 
+    [Fact]
+    public async Task The_fifth_failed_attempt_stops_retry_and_records_a_manual_review_event()
+    {
+        var hmrc = new StaticHmrc(new HmrcSubmissionResult(
+            RtiSubmissionStatus.Failed, null, "HMRC returned 503: unavailable", WasLive: false));
+        var created = await Service(hmrc).CreateEpsAsync(ValidEps(), default);
+
+        await Service(hmrc).TransmitAsync(created.Id, default);
+        for (var i = 1; i < 5; i++)
+        {
+            await Service(hmrc).RetryAsync(created.Id, default);
+            await Service(hmrc).TransmitAsync(created.Id, default);
+        }
+
+        var error = await Assert.ThrowsAsync<ApiException>(() => Service(hmrc).RetryAsync(created.Id, default));
+        Assert.Equal(409, error.StatusCode);
+
+        var events = await Service(hmrc).GetEventsAsync(created.Id, default);
+        var review = Assert.Single(events, e => e.EventType == "manual_review");
+        Assert.Contains("503", review.Detail);
+    }
+
     private sealed class ThrowingHmrc(Exception error) : IHmrcClient
     {
         public Task<HmrcSubmissionResult> SubmitAsync(RtiSubmission submission, CancellationToken ct) =>

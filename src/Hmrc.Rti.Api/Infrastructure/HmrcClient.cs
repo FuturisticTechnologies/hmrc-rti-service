@@ -150,7 +150,8 @@ public sealed class HmrcClient(
         {
             var id = ExtractSubmissionId(body) ?? submission.CorrelationId;
             return new HmrcSubmissionResult(
-                RtiSubmissionStatus.Accepted, id, "Accepted by HMRC.", live);
+                RtiSubmissionStatus.Accepted, id,
+                $"HMRC returned {(int)response.StatusCode}: accepted, submission id {id}.", live);
         }
 
         // 4xx that is not auth/rate-limit is a business rejection: the payload is
