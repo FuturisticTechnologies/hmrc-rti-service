@@ -42,6 +42,9 @@ public sealed class RtiDbContext(DbContextOptions<RtiDbContext> options, TenantC
             e.Property(x => x.PayloadHash).HasMaxLength(64).IsRequired();
             e.Property(x => x.HmrcSubmissionId).HasMaxLength(128);
             e.Property(x => x.LastError).HasMaxLength(2000);
+            e.Property(x => x.AmendmentReason).HasMaxLength(500);
+
+            e.HasOne<RtiSubmission>().WithMany().HasForeignKey(x => x.AmendsSubmissionId);
 
             // Money: never float. Matches the Decimal discipline in the Python engine.
             e.Property(x => x.TotalPayeTax).HasPrecision(14, 2);
@@ -54,7 +57,7 @@ public sealed class RtiDbContext(DbContextOptions<RtiDbContext> options, TenantC
             // One accepted FPS per pay run. Partial index so superseded or failed
             // attempts against the same pay run remain legal.
             e.HasIndex(x => new { x.TenantId, x.PayRunId })
-                .HasFilter("status = 'Accepted' AND submission_type = 'Fps'")
+                .HasFilter("status = 'Accepted' AND submission_type = 'Fps' AND amends_submission_id IS NULL")
                 .IsUnique()
                 .HasDatabaseName("ix_rti_submissions_unique_accepted_fps");
 
