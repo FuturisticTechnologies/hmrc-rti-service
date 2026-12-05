@@ -43,6 +43,25 @@ public sealed class HmrcOptions
 
     public bool IsConfigured =>
         !string.IsNullOrWhiteSpace(ClientId) && !string.IsNullOrWhiteSpace(ClientSecret);
+
+    /// <summary>SOW gating rule 3: AllowLiveSubmission AND Production. Single source of truth.</summary>
+    public bool IsLiveSubmissionPermitted(IHostEnvironment environment) =>
+        AllowLiveSubmission && environment.IsProduction();
+
+    /// <summary>
+    /// The posture the client will actually adopt: refused (live host not permitted),
+    /// live, simulated (no credentials) or sandbox.
+    /// </summary>
+    public string EffectiveMode(IHostEnvironment environment)
+    {
+        if (IsLiveHost)
+        {
+            if (!IsLiveSubmissionPermitted(environment)) return "refused";
+            return IsConfigured ? "live" : "refused";
+        }
+
+        return IsConfigured ? "sandbox" : (SimulateWhenUnconfigured ? "simulated" : "refused");
+    }
 }
 
 public sealed record HmrcSubmissionResult(
@@ -82,7 +101,8 @@ public sealed class HmrcClient(
 
         if (!_options.IsConfigured)
         {
-            if (!_options.SimulateWhenUnconfigured)
+            // A live host must never be simulated: that would report a filing that never happened.
+            if (_options.IsLiveHost || !_options.SimulateWhenUnconfigured)
             {
                 throw ApiException.BadRequest(
                     "HMRC client credentials are not configured (Hmrc:ClientId / Hmrc:ClientSecret).");
@@ -130,7 +150,8 @@ public sealed class HmrcClient(
         {
             var id = ExtractSubmissionId(body) ?? submission.CorrelationId;
             return new HmrcSubmissionResult(
-                RtiSubmissionStatus.Accepted, id, "Accepted by HMRC.", live);
+                RtiSubmissionStatus.Accepted, id,
+                $"HMRC returned {(int)response.StatusCode}: accepted, submission id {id}.", live);
         }
 
         // 4xx that is not auth/rate-limit is a business rejection: the payload is
@@ -148,8 +169,7 @@ public sealed class HmrcClient(
             status, null, $"HMRC returned {(int)response.StatusCode}: {Truncate(body, 1000)}", live);
     }
 
-    private bool IsLiveSubmissionPermitted() =>
-        _options.AllowLiveSubmission && environment.IsProduction();
+    private bool IsLiveSubmissionPermitted() => _options.IsLiveSubmissionPermitted(environment);
 
     private async Task<string> GetAccessTokenAsync(CancellationToken ct)
     {

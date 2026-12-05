@@ -8,6 +8,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using Hmrc.Rti.Api.Application.Smp;
 using Hmrc.Rti.Api.Domain;
 using Hmrc.Rti.Api.Infrastructure;
 
@@ -40,7 +41,12 @@ public static partial class RtiEnvelopeBuilder
     /// deducted. Filed on or before the payment date.
     /// </summary>
     public static string BuildFps(
-        PayRunDto payRun, string payeReference, string accountsOfficeReference, string correlationId)
+        PayRunDto payRun,
+        string payeReference,
+        string accountsOfficeReference,
+        string correlationId,
+        IReadOnlyDictionary<string, SmpPayRunEvidence>? smpEvidence = null,
+        LateReportingReason lateReportingReason = LateReportingReason.None)
     {
         var envelope = new
         {
@@ -77,37 +83,57 @@ public static partial class RtiEnvelopeBuilder
                 employerPayrollCost = Money(payRun.EmployerPayrollCost),
                 netPay = Money(payRun.NetPay),
             },
-            employees = payRun.Lines.Select(line => new
-            {
-                payrollId = line.EmployeeNumber,
-                name = line.EmployeeName,
-                pay = new
-                {
-                    gross = Money(line.GrossPay),
-                    taxable = Money(line.TaxablePay),
-                    niable = Money(line.NiablePay),
-                    net = Money(line.NetPay),
-                },
-                paye = new
-                {
-                    taxCode = line.TaxCode,
-                    basis = line.TaxBasis,
-                    taxDeducted = Money(line.PayeTax),
-                    taxDueToDate = Money(line.TaxDueToDate),
-                    taxPaidToDate = Money(line.TaxPaidToDate),
-                },
-                nationalInsurance = new
-                {
-                    category = line.NiCategory,
-                    employee = Money(line.EmployeeNi),
-                    employer = Money(line.EmployerNi),
-                    employeeToDate = Money(line.EmployeeNiDueToDate),
-                    employerToDate = Money(line.EmployerNiDueToDate),
-                },
-            }).ToArray(),
+            // HMRC code (A-H) when filed late; null when on time.
+            lateReason = lateReportingReason.ToHmrcCode(),
+            employees = payRun.Lines.Select(line => BuildEmployee(line, smpEvidence)).ToArray(),
         };
 
         return JsonSerializer.Serialize(envelope, Json);
+    }
+
+    /// <summary>
+    /// One employee's FPS entry. A dictionary rather than an anonymous type so the
+    /// SMP evidence key exists only for employees who have it: everyone else
+    /// serialises exactly as before, not with a null.
+    /// </summary>
+    private static Dictionary<string, object?> BuildEmployee(
+        PayRunLineDto line, IReadOnlyDictionary<string, SmpPayRunEvidence>? smpEvidence)
+    {
+        var employee = new Dictionary<string, object?>
+        {
+            ["payrollId"] = line.EmployeeNumber,
+            ["name"] = line.EmployeeName,
+            ["pay"] = new
+            {
+                gross = Money(line.GrossPay),
+                taxable = Money(line.TaxablePay),
+                niable = Money(line.NiablePay),
+                net = Money(line.NetPay),
+            },
+            ["paye"] = new
+            {
+                taxCode = line.TaxCode,
+                basis = line.TaxBasis,
+                taxDeducted = Money(line.PayeTax),
+                taxDueToDate = Money(line.TaxDueToDate),
+                taxPaidToDate = Money(line.TaxPaidToDate),
+            },
+            ["nationalInsurance"] = new
+            {
+                category = line.NiCategory,
+                employee = Money(line.EmployeeNi),
+                employer = Money(line.EmployerNi),
+                employeeToDate = Money(line.EmployeeNiDueToDate),
+                employerToDate = Money(line.EmployerNiDueToDate),
+            },
+        };
+
+        if (smpEvidence is not null && smpEvidence.TryGetValue(line.EmployeeNumber, out var evidence))
+        {
+            employee["statutoryMaternityPay"] = evidence;
+        }
+
+        return employee;
     }
 
     /// <summary>
@@ -123,7 +149,9 @@ public static partial class RtiEnvelopeBuilder
         decimal totalEmployeeNi,
         decimal totalEmployerNi,
         decimal totalPayeTax,
-        bool noPaymentForPeriod)
+        bool noPaymentForPeriod,
+        decimal smpRecovered = 0m,
+        decimal smpNicCompensation = 0m)
     {
         var envelope = new
         {
@@ -139,6 +167,13 @@ public static partial class RtiEnvelopeBuilder
                 employeeNi = Money(totalEmployeeNi),
                 employerNi = Money(totalEmployerNi),
                 totalLiability = Money(totalPayeTax + totalEmployeeNi + totalEmployerNi),
+                // Reported beside the gross liability, not netted off it.
+                statutoryPayRecovery = new
+                {
+                    smpRecovered = Money(smpRecovered),
+                    nicCompensationOnSmp = Money(smpNicCompensation),
+                    totalRecovered = Money(smpRecovered + smpNicCompensation),
+                },
             },
         };
 
@@ -154,10 +189,15 @@ public static partial class RtiEnvelopeBuilder
 
         // An uncommitted pay run can still change. Filing one would mean telling
         // HMRC something the ledger does not yet agree with.
-        if (!payRun.Status.Equals("committed", StringComparison.OrdinalIgnoreCase)
-            && !payRun.Status.Equals("completed", StringComparison.OrdinalIgnoreCase))
+        if (!payRun.Status.Equals("committed", StringComparison.OrdinalIgnoreCase))
         {
             errors.Add($"Pay run status is '{payRun.Status}'; only a committed pay run can be filed.");
+        }
+
+        // The envelope must be tied to the immutable ledger entry it came from.
+        if (string.IsNullOrWhiteSpace(payRun.LedgerEntryHash))
+        {
+            errors.Add("Pay run has no ledger entry hash; the filing cannot be tied to the ledger.");
         }
 
         if (payRun.Lines.Count == 0)

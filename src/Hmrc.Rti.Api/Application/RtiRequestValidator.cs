@@ -30,6 +30,7 @@ public static class RtiRequestValidator
         }
 
         CheckReferencesPresent(errors, request.EmployerPayeReference, request.AccountsOfficeReference);
+        CheckMaternityPay(errors, request.MaternityPay);
         Throw("FPS request", errors);
     }
 
@@ -50,6 +51,16 @@ public static class RtiRequestValidator
         CheckAmount(errors, "totalPayeTax", request.TotalPayeTax);
         CheckAmount(errors, "totalEmployeeNi", request.TotalEmployeeNi);
         CheckAmount(errors, "totalEmployerNi", request.TotalEmployerNi);
+        CheckAmount(errors, "smpRecovered", request.SmpRecovered);
+        CheckAmount(errors, "smpNicCompensation", request.SmpNicCompensation);
+
+        // Compensation is a fraction of the SMP that is itself recovered, so it
+        // can never be the larger of the two.
+        if (request.SmpNicCompensation > request.SmpRecovered)
+        {
+            Add(errors, "smpNicCompensation",
+                "NIC compensation cannot exceed the SMP recovered.");
+        }
 
         // A no-payment declaration tells HMRC nothing is owed for the period.
         // Sending it with liabilities attached leaves HMRC to guess which half
@@ -100,6 +111,42 @@ public static class RtiRequestValidator
         if (accountsOfficeReference is null)
         {
             Add(errors, "accountsOfficeReference", "An accounts office reference is required.");
+        }
+    }
+
+    /// <summary>
+    /// Shape only: whether the employee qualifies is for the SMP rules to judge
+    /// and record. Omitted dates bind to 0001-01-01, which nobody meant.
+    /// </summary>
+    private static void CheckMaternityPay(
+        Dictionary<string, List<string>> errors, IReadOnlyList<Smp.SmpEmployeeRequest>? entries)
+    {
+        for (var i = 0; entries is not null && i < entries.Count; i++)
+        {
+            var key = $"maternityPay[{i}]";
+            var entry = entries[i];
+
+            if (string.IsNullOrWhiteSpace(entry.EmployeeNumber))
+            {
+                Add(errors, $"{key}.employeeNumber", "An employee number is required.");
+            }
+
+            if (entry.ExpectedDueDate == default)
+            {
+                Add(errors, $"{key}.expectedDueDate", "A date is required.");
+            }
+
+            if (entry.EmploymentStartDate == default)
+            {
+                Add(errors, $"{key}.employmentStartDate", "A date is required.");
+            }
+
+            if (entry.LeaveStartDate == default)
+            {
+                Add(errors, $"{key}.leaveStartDate", "A date is required.");
+            }
+
+            CheckAmount(errors, $"{key}.averageWeeklyEarnings", entry.AverageWeeklyEarnings);
         }
     }
 

@@ -1,10 +1,11 @@
 // ---------------------------------------------------------------------------
 // Submission orchestration.
 //
-// Every status change goes through Transition(), which refuses any move the
-// state machine does not allow and appends an audit event. There is no code path
-// that sets Status directly - that is what makes the event log trustworthy.
+// Every status change goes through RtiSubmission.TransitionTo(), which validates
+// the move and appends the audit event in one step. Status has a private setter,
+// so there is no code path that bypasses the state machine.
 // ---------------------------------------------------------------------------
+using Hmrc.Rti.Api.Application.Smp;
 using Hmrc.Rti.Api.Domain;
 using Hmrc.Rti.Api.Infrastructure;
 using Microsoft.EntityFrameworkCore;
@@ -19,6 +20,15 @@ public sealed record CreateFpsRequest
     public Guid PayRunId { get; init; }
     public string EmployerPayeReference { get; init; } = string.Empty;
     public string AccountsOfficeReference { get; init; } = string.Empty;
+
+    /// <summary>
+    /// Statutory maternity pay facts for employees on this pay run. Optional;
+    /// each entry is assessed and its evidence attached to the FPS payload.
+    /// </summary>
+    public IReadOnlyList<SmpEmployeeRequest>? MaternityPay { get; init; }
+
+    /// <summary>HMRC late-reporting reason code (A-H). Required if the FPS is filed after the payment date; an error otherwise.</summary>
+    public string? LateReportingReason { get; init; }
 }
 
 public sealed record CreateEpsRequest
@@ -31,6 +41,12 @@ public sealed record CreateEpsRequest
     public decimal TotalEmployeeNi { get; init; }
     public decimal TotalEmployerNi { get; init; }
     public bool NoPaymentForPeriod { get; init; }
+
+    /// <summary>Statutory maternity pay recovered in the period. See <c>SmpRecovery</c>.</summary>
+    public decimal SmpRecovered { get; init; }
+
+    /// <summary>NIC compensation on SMP in the period; small employers only.</summary>
+    public decimal SmpNicCompensation { get; init; }
 }
 
 public sealed record SubmissionResponse
@@ -128,7 +144,6 @@ public sealed class SubmissionService(
         {
             TenantId = tenant.TenantId,
             SubmissionType = RtiSubmissionType.Fps,
-            Status = RtiSubmissionStatus.Draft,
             TaxYear = payRun.PayPeriod.TaxYear,
             PeriodNumber = payRun.PayPeriod.PeriodNumber,
             PayRunId = payRun.Id,
@@ -141,17 +156,45 @@ public sealed class SubmissionService(
             CreatedByUserId = tenant.UserId,
         };
 
+        var smp = SmpPayRunAssessor.AssessAll(request.MaternityPay, payRun);
+
+        var lateErrors = new List<string>();
+        var reason = Application.LateReportingReason.None;
+        if (!LateReporting.TryParseHmrcCode(request.LateReportingReason, out reason))
+        {
+            lateErrors.Add($"Late-reporting reason '{request.LateReportingReason}' is not an HMRC code (A-H).");
+        }
+        else
+        {
+            lateErrors.AddRange(LateReporting.Evaluate(
+                payRun.PayPeriod.PaymentDate,
+                RtiRequestValidator.UkToday(DateTimeOffset.UtcNow),
+                reason).Errors);
+        }
+
         submission.Payload = RtiEnvelopeBuilder.BuildFps(
             payRun, submission.EmployerPayeReference,
-            submission.AccountsOfficeReference, submission.CorrelationId);
+            submission.AccountsOfficeReference, submission.CorrelationId, smp.Evidence, reason);
         submission.PayloadHash = RtiEnvelopeBuilder.Hash(submission.Payload);
 
         db.Submissions.Add(submission);
-        Append(submission, "created",
-            $"FPS built from pay run {payRun.Id} ({payRun.EmployeeCount} employees).");
+        db.SubmissionEvents.Add(submission.AppendEvent(
+            "created",
+            $"FPS built from pay run {payRun.Id} ({payRun.EmployeeCount} employees).",
+            tenant.UserId));
 
         var validation = RtiEnvelopeBuilder.ValidateFps(
             payRun, submission.EmployerPayeReference, submission.AccountsOfficeReference);
+
+        if (smp.Errors.Count > 0)
+        {
+            validation = new ValidationOutcome(false, [.. validation.Errors, .. smp.Errors]);
+        }
+
+        if (lateErrors.Count > 0)
+        {
+            validation = new ValidationOutcome(false, [.. validation.Errors, .. lateErrors]);
+        }
 
         ApplyValidation(submission, validation);
         await db.SaveChangesAsync(ct);
@@ -174,7 +217,6 @@ public sealed class SubmissionService(
         {
             TenantId = tenant.TenantId,
             SubmissionType = RtiSubmissionType.Eps,
-            Status = RtiSubmissionStatus.Draft,
             TaxYear = request.TaxYear,
             PeriodNumber = request.PeriodNumber,
             EmployerPayeReference = request.EmployerPayeReference.Trim(),
@@ -190,12 +232,15 @@ public sealed class SubmissionService(
             submission.EmployerPayeReference, submission.AccountsOfficeReference,
             submission.CorrelationId,
             request.TotalEmployeeNi, request.TotalEmployerNi, request.TotalPayeTax,
-            request.NoPaymentForPeriod);
+            request.NoPaymentForPeriod,
+            request.SmpRecovered, request.SmpNicCompensation);
         submission.PayloadHash = RtiEnvelopeBuilder.Hash(submission.Payload);
 
         db.Submissions.Add(submission);
-        Append(submission, "created",
-            $"EPS built for {RtiEnvelopeBuilder.FormatTaxYear(request.TaxYear)} period {request.PeriodNumber}.");
+        db.SubmissionEvents.Add(submission.AppendEvent(
+            "created",
+            $"EPS built for {RtiEnvelopeBuilder.FormatTaxYear(request.TaxYear)} period {request.PeriodNumber}.",
+            tenant.UserId));
 
         var validation = RtiEnvelopeBuilder.ValidateEps(
             request.TaxYear, request.PeriodNumber,
@@ -220,7 +265,8 @@ public sealed class SubmissionService(
 
         if (submission.Status == RtiSubmissionStatus.Validated)
         {
-            Transition(submission, RtiSubmissionStatus.Queued, "queued", "Queued for transmission.");
+            db.SubmissionEvents.Add(submission.TransitionTo(
+                RtiSubmissionStatus.Queued, "queued", "Queued for transmission.", tenant.UserId));
         }
 
         if (submission.Status != RtiSubmissionStatus.Queued)
@@ -236,8 +282,9 @@ public sealed class SubmissionService(
                 $"Submission has reached the maximum of {MaxAttempts} attempts and needs manual review.");
         }
 
-        Transition(submission, RtiSubmissionStatus.Transmitting, "transmitting",
-            $"Attempt {submission.Attempts + 1} of {MaxAttempts}.");
+        db.SubmissionEvents.Add(submission.TransitionTo(
+            RtiSubmissionStatus.Transmitting, "transmitting",
+            $"Attempt {submission.Attempts + 1} of {MaxAttempts}.", tenant.UserId));
         submission.Attempts += 1;
         await db.SaveChangesAsync(ct);
 
@@ -253,8 +300,9 @@ public sealed class SubmissionService(
             // retry would ever touch this submission again, so record a failed
             // attempt. Not the request's token: the caller may have gone away.
             submission.LastError = Truncate(ex.Message, 2000);
-            submission.NextAttemptAt = DateTimeOffset.UtcNow.Add(BackoffFor(submission.Attempts));
-            Transition(submission, RtiSubmissionStatus.Failed, "failed", ex.Message);
+            db.SubmissionEvents.Add(submission.TransitionTo(
+                RtiSubmissionStatus.Failed, "failed", $"No response from HMRC: {ex.Message}", tenant.UserId));
+            ScheduleRetryOrManualReview(submission);
             await db.SaveChangesAsync(CancellationToken.None);
             throw;
         }
@@ -268,7 +316,8 @@ public sealed class SubmissionService(
                 submission.SubmittedAt = DateTimeOffset.UtcNow;
                 submission.LastError = null;
                 submission.NextAttemptAt = null;
-                Transition(submission, RtiSubmissionStatus.Accepted, "accepted", result.Detail);
+                db.SubmissionEvents.Add(submission.TransitionTo(
+                    RtiSubmissionStatus.Accepted, "accepted", result.Detail, tenant.UserId));
                 break;
 
             case RtiSubmissionStatus.Rejected:
@@ -276,17 +325,38 @@ public sealed class SubmissionService(
                 // A business rejection will fail identically if replayed unchanged,
                 // so no automatic retry is scheduled.
                 submission.NextAttemptAt = null;
-                Transition(submission, RtiSubmissionStatus.Rejected, "rejected", result.Detail);
+                db.SubmissionEvents.Add(submission.TransitionTo(
+                    RtiSubmissionStatus.Rejected, "rejected", result.Detail, tenant.UserId));
+                break;
+
+            case RtiSubmissionStatus.Failed:
+                submission.LastError = result.Detail;
+                db.SubmissionEvents.Add(submission.TransitionTo(
+                    RtiSubmissionStatus.Failed, "failed", result.Detail, tenant.UserId));
+                ScheduleRetryOrManualReview(submission);
                 break;
 
             default:
-                submission.LastError = result.Detail;
-                submission.NextAttemptAt = DateTimeOffset.UtcNow.Add(BackoffFor(submission.Attempts));
-                Transition(submission, RtiSubmissionStatus.Failed, "failed", result.Detail);
-                break;
+                // HmrcClient returned a status (e.g. Draft, Queued) that makes no
+                // sense from HMRC. This is a programming error, not a network event,
+                // so raise rather than silently treating it as a failure.
+                throw new InvalidOperationException(
+                    $"HmrcClient returned unexpected status '{result.Status}' " +
+                    $"for submission {submission.Id}.");
         }
 
-        await db.SaveChangesAsync(ct);
+        try
+        {
+            await db.SaveChangesAsync(ct);
+        }
+        catch (DbUpdateException ex) when (ex.InnerException is Npgsql.PostgresException { SqlState: "23505" })
+        {
+            // ix_rti_submissions_unique_accepted_fps: another FPS for this pay run
+            // was accepted first.
+            throw ApiException.Conflict(
+                $"Pay run {submission.PayRunId} already has an accepted FPS; this one was not recorded as accepted.");
+        }
+
         logger.LogInformation("rti.transmitted {SubmissionId} {Status} {Attempts}",
             submission.Id, submission.Status, submission.Attempts);
 
@@ -322,8 +392,9 @@ public sealed class SubmissionService(
                 $"Submission has reached the maximum of {MaxAttempts} attempts and needs manual review.");
         }
 
-        Transition(submission, RtiSubmissionStatus.Queued, "requeued",
-            $"Requeued after {submission.Status.ToString().ToLowerInvariant()}.");
+        db.SubmissionEvents.Add(submission.TransitionTo(
+            RtiSubmissionStatus.Queued, "requeued",
+            $"Requeued after {submission.Status.ToString().ToLowerInvariant()}.", tenant.UserId));
         submission.NextAttemptAt = null;
         await db.SaveChangesAsync(ct);
 
@@ -385,50 +456,15 @@ public sealed class SubmissionService(
     {
         if (validation.IsValid)
         {
-            Transition(submission, RtiSubmissionStatus.Validated, "validated",
-                "Local validation passed.");
+            db.SubmissionEvents.Add(submission.TransitionTo(
+                RtiSubmissionStatus.Validated, "validated", "Local validation passed.", tenant.UserId));
             return;
         }
 
-        Transition(submission, RtiSubmissionStatus.Failed, "validation_failed",
-            string.Join(" ", validation.Errors));
-        submission.LastError = string.Join(" ", validation.Errors);
-    }
-
-    /// <summary>
-    /// The only place Status is assigned. Refuses illegal moves and appends the
-    /// audit event in the same step, so the two cannot drift apart.
-    /// </summary>
-    private void Transition(
-        RtiSubmission submission, RtiSubmissionStatus to, string eventType, string detail)
-    {
-        var from = submission.Status;
-
-        if (!RtiSubmissionStateMachine.CanTransition(from, to))
-        {
-            throw ApiException.Conflict(
-                $"Illegal transition {from} -> {to}. Allowed: {FormatNext(submission)}.");
-        }
-
-        submission.Status = to;
-        submission.UpdatedAt = DateTimeOffset.UtcNow;
-        Append(submission, eventType, detail, from, to);
-    }
-
-    private void Append(
-        RtiSubmission submission, string eventType, string detail,
-        RtiSubmissionStatus? from = null, RtiSubmissionStatus? to = null)
-    {
-        db.SubmissionEvents.Add(new RtiSubmissionEvent
-        {
-            SubmissionId = submission.Id,
-            TenantId = submission.TenantId,
-            EventType = eventType,
-            FromStatus = from,
-            ToStatus = to,
-            Detail = Truncate(detail, 2000),
-            ActorUserId = tenant.UserId == Guid.Empty ? null : tenant.UserId,
-        });
+        var errors = string.Join(" ", validation.Errors);
+        db.SubmissionEvents.Add(submission.TransitionTo(
+            RtiSubmissionStatus.Failed, "validation_failed", errors, tenant.UserId));
+        submission.LastError = errors;
     }
 
     private static string FormatNext(RtiSubmission submission)
@@ -446,6 +482,25 @@ public sealed class SubmissionService(
     /// </remarks>
     internal static TimeSpan BackoffFor(int attempt) =>
         TimeSpan.FromMinutes(Math.Pow(2, Math.Clamp(attempt, 1, MaxAttempts) - 1));
+
+    /// <summary>
+    /// After a failed attempt: schedule the next backoff, or, once the attempt
+    /// ceiling is hit, stop automatic retry and record a manual-review event.
+    /// </summary>
+    private void ScheduleRetryOrManualReview(RtiSubmission submission)
+    {
+        if (submission.Attempts < MaxAttempts)
+        {
+            submission.NextAttemptAt = DateTimeOffset.UtcNow.Add(BackoffFor(submission.Attempts));
+            return;
+        }
+
+        submission.NextAttemptAt = null;
+        db.SubmissionEvents.Add(submission.AppendEvent(
+            "manual_review",
+            $"Reached the maximum of {MaxAttempts} attempts; automatic retry stopped. Last HMRC response: {submission.LastError}",
+            tenant.UserId));
+    }
 
     private static string Truncate(string value, int max) =>
         value.Length <= max ? value : value[..max];
