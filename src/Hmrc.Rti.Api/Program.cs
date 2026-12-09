@@ -27,6 +27,9 @@ builder.Services.Configure<PayrollApiOptions>(
 var payrollApiOptions =
     builder.Configuration.GetSection(PayrollApiOptions.SectionName).Get<PayrollApiOptions>()
     ?? new PayrollApiOptions();
+var hubOptions =
+    builder.Configuration.GetSection(IntegrationHubOptions.SectionName).Get<IntegrationHubOptions>()
+    ?? new IntegrationHubOptions();
 var hmrcOptions =
     builder.Configuration.GetSection(HmrcOptions.SectionName).Get<HmrcOptions>()
     ?? new HmrcOptions();
@@ -57,9 +60,16 @@ builder.Services.AddHttpClient<IPayrollApiClient, PayrollApiClient>(client =>
     client.Timeout = TimeSpan.FromSeconds(payrollApiOptions.TimeoutSeconds);
 });
 
+builder.Services.AddHttpClient<IIntegrationHubClient, IntegrationHubClient>(client =>
+{
+    client.BaseAddress = new Uri(hubOptions.BaseUrl.TrimEnd('/'));
+    client.Timeout = TimeSpan.FromSeconds(hubOptions.TimeoutSeconds);
+});
+
 // --- Application services --------------------------------------------------
 builder.Services.AddSingleton(new IdempotencyStore(RtiDbContext.Schema));
 builder.Services.AddScoped<SubmissionService>();
+builder.Services.AddScoped<PensionContributionService>();
 
 // --- API -------------------------------------------------------------------
 builder.Services.ConfigureHttpJsonOptions(options =>

@@ -81,6 +81,26 @@ Both services must share `APP_SECRET_KEY`. If they do not, every request here
 returns 401 and the reason is not obvious from the error — that is the single
 most common local setup failure.
 
+Under `docker compose` this is handled for you: one `APP_SECRET_KEY` feeds the
+Python API and both .NET services. Running `dotnet run` by hand is where it goes
+wrong. The .NET services read the secret as `PlatformAuth__SecretKey`, not
+`APP_SECRET_KEY`, so set it to the **same value** the Python API was started with:
+
+```bash
+export PlatformAuth__SecretKey="$APP_SECRET_KEY"   # same value, at least 32 characters
+```
+
+Symptoms and causes:
+
+| You see | Cause |
+|---|---|
+| `401 {"detail":"Authentication required"}` although login worked | Secrets differ, the token expired (access tokens last 30 minutes), or you sent the `refresh_token` instead of `access_token` |
+| Start-up fails with `PlatformAuth:SecretKey must be set and at least 32 characters` | Secret empty or too short |
+
+With nothing set, the service falls back to the default in `appsettings.json`,
+which matches the payroll API's default `APP_SECRET_KEY` — so a stock local
+setup works, and a customised `APP_SECRET_KEY` on the Python side does not.
+
 ## 6. Tests
 
 ```bash
@@ -122,3 +142,5 @@ sandbox. The migrations, the RLS policies and the whole HTTP surface are
 unexercised until that happens.
 
 "Builds clean and the tests pass" is not "works". Tracked as M6-12.
+
+To close it, run `scripts/verify-runtime.sh` (compose up, schemas/RLS, login, cross-tenant read, FPS build and transmit) and record its output on the ticket (SNOV-414). The hub's dispatcher step is `integration-hub/scripts/verify-dispatch.sh`.

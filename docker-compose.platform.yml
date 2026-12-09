@@ -1,0 +1,73 @@
+# SNOV-412: full platform - Postgres, Redis, payroll API, frontend and both .NET services.
+# Payroll API and frontend live in the sibling `national-insurance` clone (override with PLATFORM_ROOT).
+# Usage: docker compose -f docker-compose.platform.yml up --build
+
+# Single source of truth for the JWT secret: the payroll API signs with it and
+# both .NET services validate with it, so it cannot drift between them.
+x-jwt-secret: &jwt-secret ${APP_SECRET_KEY:-change-me-in-production-this-must-be-at-least-32-chars}
+
+x-dotnet-env: &dotnet-env
+  ASPNETCORE_ENVIRONMENT: Development
+  ConnectionStrings__Postgres: Host=postgres;Port=5432;Database=payroll;Username=payroll;Password=payroll_dev_pwd
+  PlatformAuth__SecretKey: *jwt-secret
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: payroll
+      POSTGRES_PASSWORD: payroll_dev_pwd
+      POSTGRES_DB: payroll
+    ports: ["5432:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U payroll -d payroll"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports: ["6379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  payroll-api:
+    build: ${PLATFORM_ROOT:-../national-insurance}
+    environment:
+      DATABASE_URL: postgresql+asyncpg://payroll:payroll_dev_pwd@postgres:5432/payroll
+      REDIS_URL: redis://redis:6379/0
+      APP_SECRET_KEY: *jwt-secret
+    ports: ["8000:8000"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+
+  frontend:
+    build: ${PLATFORM_ROOT:-../national-insurance}/frontend
+    ports: ["4200:80"]
+    depends_on: [payroll-api]
+
+  hmrc-rti-service:
+    build: .
+    environment:
+      <<: *dotnet-env
+      PayrollApi__BaseUrl: http://payroll-api:8000
+    ports: ["8081:8080"]
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  integration-hub:
+    build: ../integration-hub
+    environment:
+      <<: *dotnet-env
+      Connectors__SimulateWhenUnconfigured: "true"
+    ports: ["8082:8080"]
+    depends_on:
+      postgres: { condition: service_healthy }
+
+volumes:
+  pgdata:

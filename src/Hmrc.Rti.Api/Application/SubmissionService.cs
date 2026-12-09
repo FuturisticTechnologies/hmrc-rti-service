@@ -26,6 +26,18 @@ public sealed record CreateFpsRequest
     /// each entry is assessed and its evidence attached to the FPS payload.
     /// </summary>
     public IReadOnlyList<SmpEmployeeRequest>? MaternityPay { get; init; }
+
+    /// <summary>HMRC late-reporting reason code (A-H). Required if the FPS is filed after the payment date; an error otherwise.</summary>
+    public string? LateReportingReason { get; init; }
+}
+
+public sealed record AmendFpsRequest
+{
+    /// <summary>Why the accepted FPS is being corrected. Required, recorded on both audit trails.</summary>
+    public string Reason { get; init; } = string.Empty;
+
+    /// <summary>SMP facts to carry onto the amending FPS; see <see cref="CreateFpsRequest.MaternityPay"/>.</summary>
+    public IReadOnlyList<SmpEmployeeRequest>? MaternityPay { get; init; }
 }
 
 public sealed record CreateEpsRequest
@@ -55,6 +67,7 @@ public sealed record SubmissionResponse
     public string TaxYear { get; init; } = string.Empty;
     public int PeriodNumber { get; init; }
     public Guid? PayRunId { get; init; }
+    public Guid? AmendsSubmissionId { get; init; }
     public string CorrelationId { get; init; } = string.Empty;
     public string PayloadHash { get; init; } = string.Empty;
     public int EmployeeCount { get; init; }
@@ -79,6 +92,7 @@ public sealed record SubmissionResponse
         TaxYear = RtiEnvelopeBuilder.FormatTaxYear(s.TaxYear),
         PeriodNumber = s.PeriodNumber,
         PayRunId = s.PayRunId,
+        AmendsSubmissionId = s.AmendsSubmissionId,
         CorrelationId = s.CorrelationId,
         PayloadHash = s.PayloadHash,
         EmployeeCount = s.EmployeeCount,
@@ -155,9 +169,23 @@ public sealed class SubmissionService(
 
         var smp = SmpPayRunAssessor.AssessAll(request.MaternityPay, payRun);
 
+        var lateErrors = new List<string>();
+        var reason = Application.LateReportingReason.None;
+        if (!LateReporting.TryParseHmrcCode(request.LateReportingReason, out reason))
+        {
+            lateErrors.Add($"Late-reporting reason '{request.LateReportingReason}' is not an HMRC code (A-H).");
+        }
+        else
+        {
+            lateErrors.AddRange(LateReporting.Evaluate(
+                payRun.PayPeriod.PaymentDate,
+                RtiRequestValidator.UkToday(DateTimeOffset.UtcNow),
+                reason).Errors);
+        }
+
         submission.Payload = RtiEnvelopeBuilder.BuildFps(
             payRun, submission.EmployerPayeReference,
-            submission.AccountsOfficeReference, submission.CorrelationId, smp.Evidence);
+            submission.AccountsOfficeReference, submission.CorrelationId, smp.Evidence, reason);
         submission.PayloadHash = RtiEnvelopeBuilder.Hash(submission.Payload);
 
         db.Submissions.Add(submission);
@@ -174,6 +202,11 @@ public sealed class SubmissionService(
             validation = new ValidationOutcome(false, [.. validation.Errors, .. smp.Errors]);
         }
 
+        if (lateErrors.Count > 0)
+        {
+            validation = new ValidationOutcome(false, [.. validation.Errors, .. lateErrors]);
+        }
+
         ApplyValidation(submission, validation);
         await db.SaveChangesAsync(ct);
 
@@ -185,6 +218,108 @@ public sealed class SubmissionService(
 
         logger.LogInformation("rti.fps_created {SubmissionId} {PayRunId}", submission.Id, payRun.Id);
         return SubmissionResponse.From(submission);
+    }
+
+    /// <summary>
+    /// Files a further FPS carrying the pay run's revised year-to-date position.
+    /// The accepted original is only read: the link back to it is stored on the new
+    /// row, and the reverse link is an insert-only event on the original's trail.
+    /// </summary>
+    public async Task<SubmissionResponse> AmendFpsAsync(
+        Guid originalId, AmendFpsRequest request, string bearerToken, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(request.Reason) || request.Reason.Length > 500)
+        {
+            throw ApiException.BadRequest("An amendment reason of 1-500 characters is required.");
+        }
+
+        var original = await LoadAsync(originalId, ct);
+
+        if (original.SubmissionType != RtiSubmissionType.Fps
+            || original.Status != RtiSubmissionStatus.Accepted
+            || original.PayRunId is null)
+        {
+            throw ApiException.Conflict(
+                "Only an accepted FPS can be amended; a submission that is not yet accepted is corrected through retry.");
+        }
+
+        if (await db.Submissions.AnyAsync(
+                s => s.AmendsSubmissionId == originalId && s.Status == RtiSubmissionStatus.Accepted, ct))
+        {
+            throw ApiException.Conflict(
+                "This FPS has already been amended and accepted; amend the latest amendment instead.");
+        }
+
+        var payRun = await payrollApi.GetPayRunAsync(original.PayRunId.Value, bearerToken, tenant.TenantId, ct);
+        if (payRun.TenantId != tenant.TenantId)
+        {
+            throw ApiException.NotFound($"Pay run {original.PayRunId} was not found.");
+        }
+
+        var amendment = new RtiSubmission
+        {
+            TenantId = tenant.TenantId,
+            SubmissionType = RtiSubmissionType.Fps,
+            TaxYear = payRun.PayPeriod.TaxYear,
+            PeriodNumber = payRun.PayPeriod.PeriodNumber,
+            PayRunId = payRun.Id,
+            AmendsSubmissionId = original.Id,
+            AmendmentReason = request.Reason.Trim(),
+            EmployerPayeReference = original.EmployerPayeReference,
+            AccountsOfficeReference = original.AccountsOfficeReference,
+            EmployeeCount = payRun.EmployeeCount,
+            TotalPayeTax = payRun.TotalPayeTax,
+            TotalEmployeeNi = payRun.TotalEmployeeNi,
+            TotalEmployerNi = payRun.TotalEmployerNi,
+            CreatedByUserId = tenant.UserId,
+        };
+
+        var smp = SmpPayRunAssessor.AssessAll(request.MaternityPay, payRun);
+        var built = RtiEnvelopeBuilder.BuildFps(
+            payRun, amendment.EmployerPayeReference, amendment.AccountsOfficeReference,
+            amendment.CorrelationId, smp.Evidence);
+
+        var changes = FpsAmendment.Diff(original.Payload, built);
+        if (changes.Count == 0)
+        {
+            throw ApiException.Unprocessable(
+                "The pay run's year-to-date figures match the accepted FPS; there is nothing to amend.");
+        }
+
+        amendment.Payload = FpsAmendment.Stamp(
+            built, original.Id, original.HmrcSubmissionId, amendment.AmendmentReason);
+        amendment.PayloadHash = RtiEnvelopeBuilder.Hash(amendment.Payload);
+
+        var detail = FpsAmendment.Summarise(changes);
+        db.Submissions.Add(amendment);
+        db.SubmissionEvents.Add(amendment.AppendEvent(
+            "amendment_created",
+            $"Amends accepted FPS {original.Id}. Reason: {amendment.AmendmentReason}. Corrected: {detail}",
+            tenant.UserId));
+        db.SubmissionEvents.Add(original.AppendEvent(
+            "amended_by",
+            $"Amendment FPS {amendment.Id} filed. Reason: {amendment.AmendmentReason}. Corrected: {detail}",
+            tenant.UserId));
+
+        var validation = RtiEnvelopeBuilder.ValidateFps(
+            payRun, amendment.EmployerPayeReference, amendment.AccountsOfficeReference);
+        if (smp.Errors.Count > 0)
+        {
+            validation = new ValidationOutcome(false, [.. validation.Errors, .. smp.Errors]);
+        }
+
+        ApplyValidation(amendment, validation);
+        await db.SaveChangesAsync(ct);
+
+        if (!validation.IsValid)
+        {
+            throw ApiException.Unprocessable(
+                "Amending FPS failed local validation: " + string.Join(" ", validation.Errors));
+        }
+
+        logger.LogInformation("rti.fps_amendment_created {SubmissionId} {AmendsSubmissionId}",
+            amendment.Id, original.Id);
+        return SubmissionResponse.From(amendment);
     }
 
     public async Task<SubmissionResponse> CreateEpsAsync(CreateEpsRequest request, CancellationToken ct)
@@ -278,9 +413,9 @@ public sealed class SubmissionService(
             // retry would ever touch this submission again, so record a failed
             // attempt. Not the request's token: the caller may have gone away.
             submission.LastError = Truncate(ex.Message, 2000);
-            submission.NextAttemptAt = DateTimeOffset.UtcNow.Add(BackoffFor(submission.Attempts));
             db.SubmissionEvents.Add(submission.TransitionTo(
-                RtiSubmissionStatus.Failed, "failed", ex.Message, tenant.UserId));
+                RtiSubmissionStatus.Failed, "failed", $"No response from HMRC: {ex.Message}", tenant.UserId));
+            ScheduleRetryOrManualReview(submission);
             await db.SaveChangesAsync(CancellationToken.None);
             throw;
         }
@@ -309,9 +444,9 @@ public sealed class SubmissionService(
 
             case RtiSubmissionStatus.Failed:
                 submission.LastError = result.Detail;
-                submission.NextAttemptAt = DateTimeOffset.UtcNow.Add(BackoffFor(submission.Attempts));
                 db.SubmissionEvents.Add(submission.TransitionTo(
                     RtiSubmissionStatus.Failed, "failed", result.Detail, tenant.UserId));
+                ScheduleRetryOrManualReview(submission);
                 break;
 
             default:
@@ -323,7 +458,18 @@ public sealed class SubmissionService(
                     $"for submission {submission.Id}.");
         }
 
-        await db.SaveChangesAsync(ct);
+        try
+        {
+            await db.SaveChangesAsync(ct);
+        }
+        catch (DbUpdateException ex) when (ex.InnerException is Npgsql.PostgresException { SqlState: "23505" })
+        {
+            // ix_rti_submissions_unique_accepted_fps: another FPS for this pay run
+            // was accepted first.
+            throw ApiException.Conflict(
+                $"Pay run {submission.PayRunId} already has an accepted FPS; this one was not recorded as accepted.");
+        }
+
         logger.LogInformation("rti.transmitted {SubmissionId} {Status} {Attempts}",
             submission.Id, submission.Status, submission.Attempts);
 
@@ -449,6 +595,25 @@ public sealed class SubmissionService(
     /// </remarks>
     internal static TimeSpan BackoffFor(int attempt) =>
         TimeSpan.FromMinutes(Math.Pow(2, Math.Clamp(attempt, 1, MaxAttempts) - 1));
+
+    /// <summary>
+    /// After a failed attempt: schedule the next backoff, or, once the attempt
+    /// ceiling is hit, stop automatic retry and record a manual-review event.
+    /// </summary>
+    private void ScheduleRetryOrManualReview(RtiSubmission submission)
+    {
+        if (submission.Attempts < MaxAttempts)
+        {
+            submission.NextAttemptAt = DateTimeOffset.UtcNow.Add(BackoffFor(submission.Attempts));
+            return;
+        }
+
+        submission.NextAttemptAt = null;
+        db.SubmissionEvents.Add(submission.AppendEvent(
+            "manual_review",
+            $"Reached the maximum of {MaxAttempts} attempts; automatic retry stopped. Last HMRC response: {submission.LastError}",
+            tenant.UserId));
+    }
 
     private static string Truncate(string value, int max) =>
         value.Length <= max ? value : value[..max];
