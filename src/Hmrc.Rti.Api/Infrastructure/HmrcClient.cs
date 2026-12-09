@@ -141,7 +141,7 @@ public sealed class HmrcClient(
         {
             logger.LogWarning(ex, "hmrc.transport_failed {CorrelationId}", submission.CorrelationId);
             return new HmrcSubmissionResult(
-                RtiSubmissionStatus.Failed, null, $"Transport failure: {ex.Message}", live);
+                RtiSubmissionStatus.Failed, null, ErrorMapper.FromException(ex).Message, live);
         }
 
         var body = await response.Content.ReadAsStringAsync(ct);
@@ -165,8 +165,12 @@ public sealed class HmrcClient(
         logger.LogWarning("hmrc.rejected {CorrelationId} {StatusCode} {Status}",
             submission.CorrelationId, (int)response.StatusCode, status);
 
+        // HMRC's own body is kept after the readable summary: for a rejection it is the
+        // evidence of why, and the audit trail needs it.
+        var mapped = ErrorMapper.FromResponse((int)response.StatusCode, body);
         return new HmrcSubmissionResult(
-            status, null, $"HMRC returned {(int)response.StatusCode}: {Truncate(body, 1000)}", live);
+            status, null,
+            $"{mapped.Message} HMRC returned {(int)response.StatusCode}: {Truncate(body, 1000)}", live);
     }
 
     private bool IsLiveSubmissionPermitted() => _options.IsLiveSubmissionPermitted(environment);

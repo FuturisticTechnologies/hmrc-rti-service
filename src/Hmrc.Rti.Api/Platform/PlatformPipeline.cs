@@ -139,7 +139,10 @@ public static class PlatformPipelineExtensions
                 // the catch-all below would report the caller's mistake as ours.
                 logger.LogWarning("request.rejected {RequestId} {Status} {Detail}",
                     requestId, ex.StatusCode, ex.Message);
-                await ProblemWriter.WriteAsync(ctx.Response, ex.StatusCode, ex.Message);
+                // The framework's own text ("Failed to read parameter ... from the request
+                // body as JSON") is for the log, not the caller.
+                await ProblemWriter.WriteAsync(ctx.Response, ex.StatusCode,
+                    ErrorMapper.FromResponse(ex.StatusCode, null).Message);
                 return;
             }
             catch (Exception ex)
@@ -147,7 +150,7 @@ public static class PlatformPipelineExtensions
                 logger.LogError(ex, "request.failed {RequestId} {Method} {Path}",
                     requestId, ctx.Request.Method, ctx.Request.Path);
                 await ProblemWriter.WriteAsync(ctx.Response, StatusCodes.Status500InternalServerError,
-                    "Internal server error");
+                    ErrorMapper.ServerMessage);
                 return;
             }
             finally
